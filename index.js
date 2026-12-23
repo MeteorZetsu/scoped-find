@@ -3,12 +3,12 @@
 
     const EXTENSION_ID = 'scoped-find';
     const ADVANCED_FIELD_SELECTORS = [
-        '#system_prompt_textarea',          // Main Prompt
+        '#system_prompt_textarea',             // Main Prompt
         '#post_history_instructions_textarea', // Post-History Instructions
-        '#personality_textarea',            // Personality summary
-        '#scenario_pole',                   // Scenario
-        '#depth_prompt_prompt',             // Character's Note
-        '#mes_example_textarea',            // Examples of dialogue
+        '#personality_textarea',               // Personality summary
+        '#scenario_pole',                      // Scenario
+        '#depth_prompt_prompt',                // Character's Note
+        '#mes_example_textarea',               // Examples of dialogue
     ];
 
     const state = {
@@ -31,6 +31,47 @@
     let counterEl = null;
     let mirrorLayerEl = null;
     let observer = null;
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+    function bindStepButton(btn, delta) {
+        let touchStartX = 0;
+        let touchStartY = 0;
+        let handledByTouch = false;
+
+        // PC mouse: keep focus inside #sf-input
+        btn.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+        });
+
+        // Android touch: DO NOT call preventDefault on touchstart
+        btn.addEventListener('touchstart', (e) => {
+            if (e.touches.length === 1) {
+                touchStartX = e.touches[0].clientX;
+                touchStartY = e.touches[0].clientY;
+            }
+        }, { passive: true });
+
+        btn.addEventListener('touchend', (e) => {
+            if (e.changedTouches.length !== 1) return;
+            const dx = Math.abs(e.changedTouches[0].clientX - touchStartX);
+            const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
+            if (dx < 15 && dy < 15) {
+                // Cancel delayed synthetic click & prevent keyboard blur
+                e.preventDefault();
+                handledByTouch = true;
+                stepMatch(delta);
+                setTimeout(() => { handledByTouch = false; }, 450);
+            }
+        }, { passive: false });
+
+        // PC mouse / keyboard fallback
+        btn.addEventListener('click', () => {
+            if (handledByTouch) return;
+            stepMatch(delta);
+        });
+    }
 
     // -------------------------------------------------------------------------
     // UI Creation
@@ -64,6 +105,14 @@
                 <button type="button" id="sf-ok" class="sf-btn sf-btn-ok" aria-label="Close search">OK</button>
             `;
 
+            // Prevent taps inside the search bar from bubbling up to SillyTavern's
+            // "click outside to close Character Management / panels" listeners
+            for (const evt of ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend']) {
+                barEl.addEventListener(evt, (e) => {
+                    e.stopPropagation();
+                }, { passive: true });
+            }
+
             inputEl = barEl.querySelector('#sf-input');
             counterEl = barEl.querySelector('#sf-counter');
 
@@ -71,14 +120,9 @@
             const nextBtn = barEl.querySelector('#sf-next');
             const okBtn = barEl.querySelector('#sf-ok');
 
-            // Prevent buttons from stealing focus (keeps Android keyboard stable)
-            for (const btn of [prevBtn, nextBtn]) {
-                btn.addEventListener('mousedown', (e) => e.preventDefault());
-                btn.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
-            }
+            bindStepButton(prevBtn, -1);
+            bindStepButton(nextBtn, 1);
 
-            prevBtn.addEventListener('click', () => stepMatch(-1));
-            nextBtn.addEventListener('click', () => stepMatch(1));
             okBtn.addEventListener('click', () => closeSearch());
 
             inputEl.addEventListener('input', () => {
@@ -140,7 +184,6 @@
 
         item.addEventListener('click', (e) => {
             e.stopPropagation();
-            // Close the extensions dropdown menu cleanly
             menu.style.display = 'none';
             openSearch('chat');
         });
@@ -189,7 +232,6 @@
 
         popup.insertBefore(btn, closeBtn);
 
-        // Close search bar automatically if Advanced Definitions is closed
         closeBtn.addEventListener('click', () => {
             if (state.isOpen && state.scope === 'advanced') {
                 closeSearch();
@@ -215,32 +257,28 @@
     function injectAlternateGreetingsButtons() {
         const containers = document.querySelectorAll('.alternate_grettings');
         for (const container of containers) {
-            // Skip inactive <template> clones
-            if (container.closest('template')) continue;
+            // Skip SillyTavern's hidden template div (not a <template> tag!)
+            if (container.closest('template, .template_element, #alternate_greetings_template')) {
+                continue;
+            }
 
             const header = container.querySelector('.title_restorable');
             const addBtn = container.querySelector('.add_alternate_greeting');
             if (!header || !addBtn) continue;
-            if (header.querySelector('.sf-greetings-btn')) continue;
 
-            const searchBtn = document.createElement('div');
-            searchBtn.className = 'menu_button menu_button_icon sf-greetings-btn interactable';
-            searchBtn.setAttribute('tabindex', '0');
-            searchBtn.setAttribute('title', 'Search Alternate Greetings');
-            searchBtn.innerHTML = `<i class="fa-solid fa-magnifying-glass"></i><span>Search</span>`;
+            if (!header.querySelector('.sf-greetings-btn')) {
+                const searchBtn = document.createElement('div');
+                searchBtn.className = 'menu_button menu_button_icon sf-greetings-btn interactable';
+                searchBtn.setAttribute('tabindex', '0');
+                searchBtn.setAttribute('title', 'Search Alternate Greetings');
+                searchBtn.innerHTML = `<i class="fa-solid fa-magnifying-glass"></i><span>Search</span>`;
 
-            searchBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const dialog = container.closest('dialog');
-                openSearch('greetings', dialog || container);
-            });
-
-            // Group [Search] and [+ Add] neatly on the right side of the header
-            const actionsWrap = document.createElement('div');
-            actionsWrap.className = 'sf-greetings-actions';
-            addBtn.parentElement.insertBefore(actionsWrap, addBtn);
-            actionsWrap.appendChild(searchBtn);
-            actionsWrap.appendChild(addBtn);
+                const actionsWrap = document.createElement('div');
+                actionsWrap.className = 'sf-greetings-actions';
+                addBtn.parentElement.insertBefore(actionsWrap, addBtn);
+                actionsWrap.appendChild(searchBtn);
+                actionsWrap.appendChild(addBtn);
+            }
 
             // Auto-close search bar if its owning dialog closes
             const dialog = container.closest('dialog');
@@ -253,6 +291,22 @@
                 });
             }
         }
+    }
+
+    function bindDelegatedGreetingsClick() {
+        // Delegated listener guarantees the button works even if cloned
+        document.addEventListener('click', (e) => {
+            const target = e.target instanceof Element ? e.target : null;
+            const btn = target?.closest('.sf-greetings-btn');
+            if (!btn) return;
+            e.stopPropagation();
+
+            const container = btn.closest('.alternate_grettings');
+            if (!container) return;
+
+            const dialog = container.closest('dialog');
+            openSearch('greetings', dialog || container);
+        });
     }
 
     function ensureAllButtons() {
@@ -301,7 +355,6 @@
         updateViewportPosition();
         attachGlobalListeners();
 
-        // Keep Android soft keyboard opening reliably inside the user gesture
         requestAnimationFrame(() => {
             if (state.isOpen) {
                 inputEl.focus({ preventScroll: true });
@@ -428,7 +481,12 @@
             const root = state.scopeRoot || document.querySelector('dialog.popup[open] .alternate_grettings');
             if (!root) return [];
             return Array.from(root.querySelectorAll('.alternate_greetings_list textarea, textarea'))
-                .filter((el, idx, arr) => el instanceof HTMLTextAreaElement && arr.indexOf(el) === idx && !el.closest('#sf-bar'));
+                .filter((el, idx, arr) =>
+                    el instanceof HTMLTextAreaElement &&
+                    arr.indexOf(el) === idx &&
+                    !el.closest('#sf-bar') &&
+                    !el.closest('.template_element, #alternate_greetings_template')
+                );
         }
 
         return [];
@@ -527,7 +585,6 @@
         for (const block of messageBlocks) {
             if (!isElementVisible(block)) continue;
 
-            // Collect text nodes first so DOM mutation never disrupts iteration
             const textNodes = [];
             const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
                 acceptNode(node) {
@@ -630,7 +687,6 @@
             if (lastPos < value.length) {
                 contentEl.appendChild(document.createTextNode(value.slice(lastPos)));
             }
-            // Trailing zero-width space prevents collapse of trailing newlines
             contentEl.appendChild(document.createTextNode('\u200b'));
 
             viewportEl.appendChild(contentEl);
@@ -650,7 +706,7 @@
     }
 
     // -------------------------------------------------------------------------
-    // Mirror Synchronization (pixel-accurate textarea highlight overlay)
+    // Mirror Synchronization
     // -------------------------------------------------------------------------
     function copyTextareaTypography(ta, contentEl) {
         const cs = window.getComputedStyle(ta);
@@ -784,7 +840,6 @@
             return;
         }
 
-        // Scroll nearest scrollable ancestor cleanly so match sits near center
         let parent = el.parentElement;
         while (parent && parent !== document.documentElement) {
             const cs = window.getComputedStyle(parent);
@@ -804,7 +859,6 @@
     }
 
     function applyActiveMatch(scrollToIt = true) {
-        // Clear previous active highlight
         document.querySelectorAll('mark.sf-mark.sf-active, mark.sf-ta-mark.sf-active').forEach((m) => {
             m.classList.remove('sf-active');
         });
@@ -822,21 +876,17 @@
             markEl.classList.add('sf-active');
 
             if (scrollToIt) {
-                // Auto-expand collapsed sections (e.g., Prompt Overrides in Advanced Definitions)
                 if (state.scope === 'advanced') {
                     expandParentDrawersIfCollapsed(ta);
                 }
 
-                // Sync first so mark layout is measured at exact textarea width
                 syncAllMirrors();
 
-                // 1) Scroll the textarea itself to bring the matched line to its vertical center
                 const markTop = markEl.offsetTop;
                 const markHeight = markEl.offsetHeight || 20;
                 const targetScrollTop = Math.max(0, markTop - ta.clientHeight / 2 + markHeight / 2);
                 ta.scrollTop = targetScrollTop;
 
-                // 2) Scroll the enclosing container/popup so the match itself sits in the visible area
                 syncAllMirrors();
                 const markRect = markEl.getBoundingClientRect();
                 const taRect = ta.getBoundingClientRect();
@@ -845,7 +895,6 @@
                     : ta;
                 scrollElementIntoVisibleArea(dummyTarget);
 
-                // 3) Re-sync mirrors immediately and once more after layout settles
                 syncAllMirrors();
                 clearTimeout(state.syncTimeout);
                 state.syncTimeout = setTimeout(() => {
@@ -887,9 +936,9 @@
     // -------------------------------------------------------------------------
     function init() {
         ensureUI();
+        bindDelegatedGreetingsClick();
         ensureAllButtons();
 
-        // Keep button alignment clean when Advanced Definitions opens
         const advBtn = document.getElementById('advanced_div');
         if (advBtn) {
             advBtn.addEventListener('click', () => {
@@ -900,7 +949,6 @@
             });
         }
 
-        // Watch for dynamically opened Alternate Greetings popups or UI reloads
         observer = new MutationObserver(() => {
             ensureAllButtons();
             if (state.isOpen && state.scope === 'advanced') {
