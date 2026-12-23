@@ -2,6 +2,9 @@
     'use strict';
 
     const EXTENSION_ID = 'scoped-find';
+    const WHOLE_WORD_STORAGE_KEY = 'scoped_find_whole_word';
+    const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+
     const ADVANCED_FIELD_SELECTORS = [
         '#system_prompt_textarea',             // Main Prompt
         '#post_history_instructions_textarea', // Post-History Instructions
@@ -11,11 +14,28 @@
         '#mes_example_textarea',               // Examples of dialogue
     ];
 
+    function loadWholeWordSetting() {
+        try {
+            return localStorage.getItem(WHOLE_WORD_STORAGE_KEY) === '1';
+        } catch {
+            return false;
+        }
+    }
+
+    function saveWholeWordSetting(enabled) {
+        try {
+            localStorage.setItem(WHOLE_WORD_STORAGE_KEY, enabled ? '1' : '0');
+        } catch {
+            // ignore storage errors
+        }
+    }
+
     const state = {
         isOpen: false,
         scope: null,        // 'chat' | 'character' | 'advanced' | 'greetings'
         scopeRoot: null,    // <dialog> element for greetings, otherwise null
         query: '',
+        wholeWord: loadWholeWordSetting(),
         matches: [],        // Array of match descriptors
         currentIndex: -1,
         hostEl: null,       // document.body or open <dialog>
@@ -29,13 +49,14 @@
     let barEl = null;
     let inputEl = null;
     let counterEl = null;
+    let wholeWordBtnEl = null;
     let mirrorLayerEl = null;
     let observer = null;
 
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
-    function bindStepButton(btn, delta) {
+    function bindTapButton(btn, handler) {
         let touchStartX = 0;
         let touchStartY = 0;
         let handledByTouch = false;
@@ -61,7 +82,7 @@
                 // Cancel delayed synthetic click & prevent keyboard blur
                 e.preventDefault();
                 handledByTouch = true;
-                stepMatch(delta);
+                handler();
                 setTimeout(() => { handledByTouch = false; }, 450);
             }
         }, { passive: false });
@@ -69,8 +90,31 @@
         // PC mouse / keyboard fallback
         btn.addEventListener('click', () => {
             if (handledByTouch) return;
-            stepMatch(delta);
+            handler();
         });
+    }
+
+    function updateWholeWordUI() {
+        if (!wholeWordBtnEl) return;
+        const icon = wholeWordBtnEl.querySelector('i');
+        wholeWordBtnEl.classList.toggle('sf-active-opt', state.wholeWord);
+        wholeWordBtnEl.setAttribute('aria-pressed', state.wholeWord ? 'true' : 'false');
+        if (icon) {
+            icon.className = state.wholeWord
+                ? 'fa-solid fa-square-check'
+                : 'fa-regular fa-square';
+        }
+    }
+
+    function toggleWholeWord() {
+        state.wholeWord = !state.wholeWord;
+        saveWholeWordSetting(state.wholeWord);
+        updateWholeWordUI();
+
+        clearTimeout(state.debounceTimer);
+        if (inputEl && inputEl.value) {
+            runSearch(inputEl.value, true);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -96,6 +140,16 @@
                     />
                     <span id="sf-counter"></span>
                 </div>
+                <button
+                    type="button"
+                    id="sf-whole-word"
+                    class="sf-btn sf-btn-ww"
+                    aria-label="Match whole word"
+                    aria-pressed="false"
+                    title="Whole word"
+                >
+                    <i class="fa-regular fa-square"></i><span>W</span>
+                </button>
                 <button type="button" id="sf-prev" class="sf-btn" aria-label="Previous match" title="Previous">
                     <i class="fa-solid fa-arrow-up"></i>
                 </button>
@@ -115,13 +169,17 @@
 
             inputEl = barEl.querySelector('#sf-input');
             counterEl = barEl.querySelector('#sf-counter');
+            wholeWordBtnEl = barEl.querySelector('#sf-whole-word');
 
             const prevBtn = barEl.querySelector('#sf-prev');
             const nextBtn = barEl.querySelector('#sf-next');
             const okBtn = barEl.querySelector('#sf-ok');
 
-            bindStepButton(prevBtn, -1);
-            bindStepButton(nextBtn, 1);
+            updateWholeWordUI();
+
+            bindTapButton(wholeWordBtnEl, () => toggleWholeWord());
+            bindTapButton(prevBtn, () => stepMatch(-1));
+            bindTapButton(nextBtn, () => stepMatch(1));
 
             okBtn.addEventListener('click', () => closeSearch());
 
@@ -257,7 +315,6 @@
     function injectAlternateGreetingsButtons() {
         const containers = document.querySelectorAll('.alternate_grettings');
         for (const container of containers) {
-            // Skip SillyTavern's hidden template div (not a <template> tag!)
             if (container.closest('template, .template_element, #alternate_greetings_template')) {
                 continue;
             }
@@ -280,7 +337,6 @@
                 actionsWrap.appendChild(addBtn);
             }
 
-            // Auto-close search bar if its owning dialog closes
             const dialog = container.closest('dialog');
             if (dialog && !dialog.dataset.sfCloseBound) {
                 dialog.dataset.sfCloseBound = '1';
@@ -294,7 +350,6 @@
     }
 
     function bindDelegatedGreetingsClick() {
-        // Delegated listener guarantees the button works even if cloned
         document.addEventListener('click', (e) => {
             const target = e.target instanceof Element ? e.target : null;
             const btn = target?.closest('.sf-greetings-btn');
@@ -346,6 +401,7 @@
             : document.body;
 
         mountUI(host);
+        updateWholeWordUI();
         barEl.classList.remove('sf-hidden');
         mirrorLayerEl.classList.remove('sf-hidden');
 
@@ -460,7 +516,7 @@
     }
 
     // -------------------------------------------------------------------------
-    // Target Resolution
+    // Target Resolution & Matching
     // -------------------------------------------------------------------------
     function getTargetTextareas() {
         if (state.scope === 'character') {
@@ -492,13 +548,29 @@
         return [];
     }
 
-    function findAllIndices(haystackLower, needleLower) {
+    function isWordChar(ch) {
+        return ch ? WORD_CHAR_RE.test(ch) : false;
+    }
+
+    function findAllIndices(haystackLower, needleLower, wholeWord) {
         const indices = [];
         if (!needleLower) return indices;
+
+        const needleLen = needleLower.length;
+        const checkStart = wholeWord && isWordChar(needleLower[0]);
+        const checkEnd = wholeWord && isWordChar(needleLower[needleLen - 1]);
+
         let pos = 0;
         while ((pos = haystackLower.indexOf(needleLower, pos)) !== -1) {
-            indices.push(pos);
-            pos += needleLower.length;
+            const startOk = !checkStart || !isWordChar(haystackLower[pos - 1]);
+            const endOk = !checkEnd || !isWordChar(haystackLower[pos + needleLen]);
+
+            if (startOk && endOk) {
+                indices.push(pos);
+                pos += needleLen;
+            } else {
+                pos += 1;
+            }
         }
         return indices;
     }
@@ -615,7 +687,7 @@
 
             for (const textNode of textNodes) {
                 const text = textNode.nodeValue;
-                const indices = findAllIndices(text.toLowerCase(), needleLower);
+                const indices = findAllIndices(text.toLowerCase(), needleLower, state.wholeWord);
                 if (indices.length === 0) continue;
 
                 const frag = document.createDocumentFragment();
@@ -648,7 +720,7 @@
 
         for (const ta of textareas) {
             const value = ta.value || '';
-            const indices = findAllIndices(value.toLowerCase(), needleLower);
+            const indices = findAllIndices(value.toLowerCase(), needleLower, state.wholeWord);
             if (indices.length === 0) continue;
 
             const clipEl = document.createElement('div');
